@@ -561,7 +561,7 @@ components:
         extra: { type: object, nullable: true, additionalProperties: true, description: Datos adicionales (no se incluye en el listado). }
         estado: { $ref: '#/components/schemas/EstadoRemesa' }
         radicado: { type: integer, nullable: true, description: Número de radicado del RNDC; `null` si aún no se radica. }
-        rndcError: { type: string, nullable: true, description: Último error devuelto por el RNDC, si lo hubo. }
+        rndcError: { type: string, nullable: true, description: 'Último error devuelto por el RNDC, si lo hubo.' }
         radicadoAt: { type: string, format: date-time, nullable: true }
         createdBy: { type: string, format: uuid, nullable: true }
         createdAt: { type: string, format: date-time }
