@@ -1,0 +1,700 @@
+openapi: 3.0.3
+info:
+  title: Poseidon - API de Remesas
+  version: 1.0.0
+  description: |
+    Contrato de la Lambda `poseidon-remesas-prod` (handler `index.handler`), expuesta en la API HTTP
+    `poseidon-api-prod`. Una **remesa** describe la **carga que se transporta**: producto, cantidad, remitente,
+    destinatario, póliza y pactos de tiempo de cargue y descargue. Cada remesa recibe un **consecutivo** (prefijo de la
+    empresa + número secuencial) y puede pertenecer a un viaje. Se radica ante el RNDC (proceso 3) y luego se **cumple**
+    (proceso 5).
+
+    **Estados de la remesa:** `BORRADOR` → (radicar) `EN_COLA` → `RADICADO` (o `RECHAZADO`); también `ANULADO`. Solo se
+    puede **editar** una remesa en `BORRADOR` o `RECHAZADO`, y al editarla vuelve a `BORRADOR`.
+
+    **Radicar y cumplir son asíncronos.** No hablan con el RNDC dentro de la llamada: **encolan un trabajo en SQS** que
+    procesa el worker y responden **202** con el `jobId`. El resultado se consulta con `GET /v1/jobs/{id}`. Esta lambda
+    **publica en la cola SQS**.
+
+    **Pactos por defecto.** Si la remesa no trae `pactoCargue` o `pactoDescargue`, se toman de los parámetros vigentes
+    de la empresa `horas_pacto_cargue_default` y `horas_pacto_descargue_default` (valor `{"horas": n, "minutos": n}`).
+    **Si no existen y no se envía el pacto, crear la remesa falla (422).**
+
+    **Catálogos.** `naturalezaCarga`, `empaque` y `unidadMedida` son alias de los catálogos `naturaleza_carga`,
+    `empaque` y `unidad_medida`. **Si los catálogos no están cargados, crear una remesa responde 400.**
+
+    **Autenticación.** Todas las rutas exigen un **ID token** de Cognito (`Authorization: Bearer <token>`), validado
+    por el autorizador JWT de API Gateway; el token debe traer `sub` y `custom:tenant_id`. La empresa se toma **solo**
+    del token. El usuario debe estar registrado y activo.
+
+    **Autorización por rol:** `consulta` < `despachador` < `admin`. Lectura: consulta o superior. Crear, editar,
+    radicar y cumplir: despachador o superior. **No hay borrado.**
+
+    **Encabezados obligatorios:** `message-uuid` y `request-app-id`. Los `POST` exigen además `Idempotency-Key`.
+
+    **Formato de respuesta.** Siempre un objeto con `headers`, `messageResponse` y `data` (más `pagination` en el listado) o `errors`.
+  contact:
+    name: Hidrasoft S.A.S. - Equipo de desarrollo
+
+servers:
+  - url: https://5e8cpcgbwl.execute-api.us-east-1.amazonaws.com
+    description: Producción (ambiente RNDC de pruebas)
+
+security:
+  - cognitoIdToken: []
+
+tags:
+  - name: Remesas
+    description: Maestro de remesas
+  - name: RNDC
+    description: Radicación y cumplido ante el RNDC (asíncronos)
+
+paths:
+  /v1/remesas:
+    get:
+      tags: [Remesas]
+      summary: Listar remesas
+      description: |
+        Lista paginada, de la más reciente a la más antigua. Es un **resumen**: no incluye `extra` ni `poliza`
+        (están en el detalle). `pageSize` y `pageNumber` son **obligatorios**. Rol mínimo: `consulta`.
+      operationId: listarRemesas
+      parameters:
+        - $ref: '#/components/parameters/MessageUuid'
+        - $ref: '#/components/parameters/RequestAppId'
+        - name: pageSize
+          in: query
+          required: true
+          description: Registros por página (1 a 200).
+          schema: { type: integer, minimum: 1, maximum: 200, example: 20 }
+        - name: pageNumber
+          in: query
+          required: true
+          description: Número de página, desde 1.
+          schema: { type: integer, minimum: 1, example: 1 }
+        - name: estado
+          in: query
+          description: Estado exacto de la remesa.
+          schema: { $ref: '#/components/schemas/EstadoRemesa' }
+        - name: viajeId
+          in: query
+          description: Solo las remesas de ese viaje.
+          schema: { type: string, format: uuid }
+        - name: clienteId
+          in: query
+          description: Solo las remesas de ese cliente.
+          schema: { type: string, format: uuid }
+        - name: consecutivo
+          in: query
+          description: Consecutivo **exacto**.
+          schema: { type: string, example: DEMO1 }
+        - name: radicado
+          in: query
+          description: Número de radicado RNDC **exacto** (entero mayor que 0).
+          schema: { type: integer, minimum: 1 }
+        - name: desde
+          in: query
+          description: Remesas creadas desde esa fecha (inclusive).
+          schema: { type: string, format: date, example: '2026-01-01' }
+        - name: hasta
+          in: query
+          description: Remesas creadas hasta esa fecha (inclusive).
+          schema: { type: string, format: date, example: '2026-12-31' }
+      responses:
+        '200':
+          description: Página de remesas.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ListaRemesas' }
+        '400': { $ref: '#/components/responses/SolicitudInvalida' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+    post:
+      tags: [Remesas]
+      summary: Crear una remesa
+      description: |
+        Crea la remesa en `BORRADOR` con su consecutivo. **No la envía al RNDC** (eso lo hace `radicar`).
+
+        Valida: cliente **activo**; remitente, destinatario y propietario de la carga (si se envía) con **tercero y sede
+        activos** y con la sede **perteneciente a ese tercero**; póliza, pactos y valores de catálogo. Si se envía
+        `viajeId`, el viaje debe estar en `BORRADOR`, ser del mismo cliente, y su manifiesto no puede estar ya en cola o
+        radicado.
+
+        Rol mínimo: `despachador`.
+
+        **Idempotencia.** Reenviar la misma `Idempotency-Key` con el mismo cuerpo devuelve la respuesta original sin
+        crear otra remesa; la misma clave con una solicitud distinta responde 409.
+      operationId: crearRemesa
+      parameters:
+        - $ref: '#/components/parameters/MessageUuid'
+        - $ref: '#/components/parameters/RequestAppId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CrearRemesa' }
+            example:
+              clienteId: 3f2b6f0e-6a53-4f3a-9e0b-0f6b1f1d8a11
+              naturalezaCarga: CARGA NORMAL
+              empaque: CAJAS
+              producto: { descripcion: Mercancía general }
+              cantidad: 1000
+              unidadMedida: KILOGRAMOS
+              remitente: { terceroId: 9c1d2c7e-6b3f-4d57-8a8e-2f3d5a1b7c90, sedeId: 1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b }
+              destinatario: { terceroId: 2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f60, sedeId: 3e4f5a6b-7c8d-4e9f-a0b1-2c3d4e5f6071 }
+              pactoCargue: { horas: 2, minutos: 0 }
+              pactoDescargue: { horas: 2, minutos: 0 }
+      responses:
+        '201':
+          description: Remesa creada en `BORRADOR`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaRemesa' }
+        '400':
+          description: |
+            Datos inválidos (campos faltantes o con formato incorrecto, campos no permitidos), cliente, tercero o sede
+            **inactivo**, sede que no pertenece al tercero, cliente distinto del del viaje, valor que no existe en el
+            catálogo, o faltan `Idempotency-Key` / `message-uuid` / `request-app-id`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+              example:
+                headers: { httpStatusCode: 400, httpStatusDesc: BAD_REQUEST, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+                messageResponse: { responseCode: '400', responseMessage: Solicitud incorrecta, responseDetails: Los datos enviados son inválidos o están mal formateados. }
+                errors: [{ errorCode: '400', errorDetail: 'cantidad: Too small: expected number to be >0' }]
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404':
+          description: No existe el cliente, el viaje, algún tercero o alguna sede referenciados.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+              example:
+                headers: { httpStatusCode: 404, httpStatusDesc: NOT_FOUND, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+                messageResponse: { responseCode: '404', responseMessage: Recurso no encontrado, responseDetails: El recurso solicitado no existe o no está disponible. }
+                errors: [{ errorCode: '404', errorDetail: Cliente no encontrado }]
+        '409':
+          description: El viaje ya no admite remesas (no está en `BORRADOR` o su manifiesto ya está en cola o radicado), o la `Idempotency-Key` ya se usó con una solicitud distinta.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '422':
+          description: Falta el parámetro `horas_pacto_cargue_default` o `horas_pacto_descargue_default` y la remesa no trae el pacto.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+              example:
+                headers: { httpStatusCode: 422, httpStatusDesc: UNPROCESSABLE_ENTITY, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+                messageResponse: { responseCode: '422', responseMessage: Regla de negocio no cumplida, responseDetails: La solicitud es válida pero no puede procesarse. }
+                errors: [{ errorCode: '422', errorDetail: 'Falta el parámetro horas_pacto_cargue_default vigente en 2026-12-16 o envíe pactoCargue en la remesa' }]
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+  /v1/remesas/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdRemesa'
+      - $ref: '#/components/parameters/MessageUuid'
+      - $ref: '#/components/parameters/RequestAppId'
+    get:
+      tags: [Remesas]
+      summary: Obtener el detalle de una remesa
+      description: Devuelve la remesa completa y su cumplido (o `null` si no tiene). Rol mínimo `consulta`.
+      operationId: obtenerRemesa
+      responses:
+        '200':
+          description: Remesa encontrada.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaRemesa' }
+        '400': { $ref: '#/components/responses/SolicitudInvalida' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/NoEncontrado' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+    put:
+      tags: [Remesas]
+      summary: Editar una remesa
+      description: |
+        Edición **parcial**: solo se modifican los campos enviados. **Solo** se puede editar una remesa en `BORRADOR` o
+        `RECHAZADO`; al editarla vuelve a `BORRADOR` y se borra el error previo del RNDC. No se puede cambiar el
+        `viajeId` ni el consecutivo. Si se cambia el cliente y la remesa es de un viaje, debe seguir siendo el del
+        viaje. Rol mínimo `despachador`.
+      operationId: editarRemesa
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EditarRemesa' }
+            example:
+              cantidad: 1200
+              pactoCargue: { horas: 3, minutos: 30 }
+      responses:
+        '200':
+          description: Remesa actualizada (en `BORRADOR`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaRemesa' }
+        '400':
+          description: Datos inválidos, campos no permitidos (incluye `viajeId` y `consecutivo`), cliente o terceros inactivos, o cliente distinto del del viaje.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/NoEncontrado' }
+        '409':
+          description: La remesa no está en `BORRADOR` ni `RECHAZADO` ("No se puede editar una remesa en estado ...").
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+  /v1/remesas/{id}/radicar:
+    parameters:
+      - $ref: '#/components/parameters/IdRemesa'
+      - $ref: '#/components/parameters/MessageUuid'
+      - $ref: '#/components/parameters/RequestAppId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [RNDC]
+      summary: Radicar la remesa ante el RNDC
+      description: |
+        Pasa la remesa a `EN_COLA` y **encola** su radicación (proceso 3). Sin cuerpo. Solo se puede radicar una
+        remesa en `BORRADOR`. Rol mínimo `despachador`.
+
+        **Requisito:** la empresa debe tener configuración RNDC activa para el ambiente (`tenant_rndc_config`); si no,
+        responde 422 y la remesa no cambia de estado.
+      operationId: radicarRemesa
+      responses:
+        '202':
+          description: Trabajo encolado (o reutilizado si ya había uno activo).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaJob' }
+        '400': { $ref: '#/components/responses/SolicitudInvalida' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/NoEncontrado' }
+        '409':
+          description: La remesa no está en `BORRADOR` ("La remesa está en estado ..."), o la `Idempotency-Key` ya se usó con una solicitud distinta.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '422':
+          description: El RNDC no está configurado para el ambiente de la empresa.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+  /v1/remesas/{id}/cumplido:
+    parameters:
+      - $ref: '#/components/parameters/IdRemesa'
+      - $ref: '#/components/parameters/MessageUuid'
+      - $ref: '#/components/parameters/RequestAppId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [RNDC]
+      summary: Registrar y enviar el cumplido de la remesa
+      description: |
+        Guarda el **cumplido** de una remesa ya **radicada** y **encola** su envío (proceso 5). También sirve para
+        **corregir** un cumplido rechazado. Rol mínimo `despachador`.
+
+        Reglas del servidor:
+        - La remesa debe estar `RADICADO`.
+        - Los **seis tiempos** (`llegada`, `entrada` y `salida`, de cargue y de descargue) son **obligatorios**, aunque el
+          esquema los marque como opcionales.
+        - `SUSPENSION` exige `motivoSuspension`, que debe existir en el catálogo `motivo_suspension`.
+        - `DIFERENCIA_CANTIDAD` corresponde **exactamente** cuando `cantidadEntregada` difiere de `cantidadCargada`.
+        - Si ya existe un cumplido, solo se puede reemplazar si está en `BORRADOR` o `RECHAZADO`.
+
+        **Requisito:** configuración RNDC activa para el ambiente (422 si no).
+      operationId: cumplirRemesa
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CumplidoRemesa' }
+            example:
+              tipo: NORMAL
+              cantidadCargada: 1000
+              cantidadEntregada: 1000
+              tiempos:
+                llegadaCargue: '2026-12-16T08:00:00-05:00'
+                entradaCargue: '2026-12-16T08:30:00-05:00'
+                salidaCargue: '2026-12-16T10:00:00-05:00'
+                llegadaDescargue: '2026-12-17T08:00:00-05:00'
+                entradaDescargue: '2026-12-17T08:30:00-05:00'
+                salidaDescargue: '2026-12-17T10:00:00-05:00'
+      responses:
+        '202':
+          description: Trabajo encolado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaJob' }
+        '400':
+          description: |
+            Datos inválidos, campos no permitidos, faltan tiempos del cumplido, `SUSPENSION` sin motivo o con un motivo
+            que no está en el catálogo, o `tipo` incoherente con las cantidades.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+              example:
+                headers: { httpStatusCode: 400, httpStatusDesc: BAD_REQUEST, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+                messageResponse: { responseCode: '400', responseMessage: Solicitud incorrecta, responseDetails: Los datos enviados son inválidos o están mal formateados. }
+                errors: [{ errorCode: '400', errorDetail: 'Faltan los tiempos del cumplido: tiempos.llegadaCargue, tiempos.salidaDescargue' }]
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/NoEncontrado' }
+        '409':
+          description: La remesa no está radicada, ya tiene un cumplido que no se puede reemplazar, o la `Idempotency-Key` ya se usó con una solicitud distinta.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '422':
+          description: El RNDC no está configurado para el ambiente de la empresa.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
+components:
+  securitySchemes:
+    cognitoIdToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: ID token de Cognito (pool `us-east-1_YJdKEkmQ2`) con `sub` y `custom:tenant_id`. No usar access token.
+
+  parameters:
+    MessageUuid:
+      name: message-uuid
+      in: header
+      required: true
+      description: Identificador de la solicitud. Se devuelve en `headers.messageUuid` de la respuesta.
+      schema: { type: string, example: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101 }
+    RequestAppId:
+      name: request-app-id
+      in: header
+      required: true
+      description: Identificador de la aplicación que llama. Se devuelve en `headers.requestAppId`.
+      schema: { type: string, example: poseidon-front }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Clave única por operación (máx. 100 caracteres). Reutilizarla solo para reintentar la misma operación.
+      schema: { type: string, maxLength: 100, example: crear-remesa-001 }
+    IdRemesa:
+      name: id
+      in: path
+      required: true
+      description: UUID de la remesa. Un id mal formado se responde igual que uno inexistente (404).
+      schema: { type: string, format: uuid }
+
+  schemas:
+    EstadoRemesa:
+      type: string
+      enum: [BORRADOR, EN_COLA, RADICADO, RECHAZADO, ANULADO]
+      description: Estado de la remesa ante el RNDC.
+
+    ParteRemesa:
+      type: object
+      additionalProperties: false
+      required: [terceroId, sedeId]
+      description: Tercero y una de sus sedes (la sede debe pertenecer al tercero; ambos activos).
+      properties:
+        terceroId: { type: string, format: uuid }
+        sedeId: { type: string, format: uuid }
+
+    Poliza:
+      type: object
+      additionalProperties: false
+      required: [dueno, numero, companiaNit, vence]
+      properties:
+        dueno: { type: string, enum: [E, G, R, D, N], description: Quién toma la póliza (código RNDC). }
+        numero: { type: string, minLength: 1, maxLength: 200 }
+        companiaNit: { type: string, minLength: 1, maxLength: 200 }
+        vence: { type: string, format: date }
+
+    Pacto:
+      type: object
+      additionalProperties: false
+      required: [horas, minutos]
+      description: Tiempo pactado de cargue o descargue.
+      properties:
+        horas: { type: integer, minimum: 0, maximum: 999 }
+        minutos: { type: integer, minimum: 0, maximum: 59 }
+
+    ProductoEntrada:
+      type: object
+      additionalProperties: false
+      required: [descripcion]
+      properties:
+        codigo: { type: string, nullable: true, minLength: 1, maxLength: 200 }
+        descripcion: { type: string, minLength: 1, maxLength: 200 }
+
+    CamposRemesa:
+      type: object
+      description: Campos de una remesa (compartidos por crear y editar).
+      properties:
+        tipoOperacion: { type: string, minLength: 1, maxLength: 200 }
+        naturalezaCarga: { type: string, description: Alias del catálogo `naturaleza_carga`. }
+        empaque: { type: string, description: Alias del catálogo `empaque`. }
+        producto: { $ref: '#/components/schemas/ProductoEntrada' }
+        cantidad: { type: number, exclusiveMinimum: true, minimum: 0, maximum: 99999999 }
+        unidadMedida: { type: string, description: Alias del catálogo `unidad_medida`. }
+        pesoContenedorVacio: { type: number, nullable: true, exclusiveMinimum: true, minimum: 0, maximum: 99999999 }
+        remitente: { $ref: '#/components/schemas/ParteRemesa' }
+        destinatario: { $ref: '#/components/schemas/ParteRemesa' }
+        propietarioCarga:
+          allOf:
+            - $ref: '#/components/schemas/ParteRemesa'
+          nullable: true
+        poliza:
+          allOf:
+            - $ref: '#/components/schemas/Poliza'
+          nullable: true
+        pactoCargue: { $ref: '#/components/schemas/Pacto' }
+        pactoDescargue: { $ref: '#/components/schemas/Pacto' }
+        citaCargue: { type: string, format: date-time, nullable: true, description: Fecha y hora con desfase horario. }
+        citaDescargue: { type: string, format: date-time, nullable: true, description: Fecha y hora con desfase horario. }
+        ordenServicioGenerador: { type: string, nullable: true, minLength: 1, maxLength: 200 }
+        valorCobrado: { type: number, minimum: 0, multipleOf: 0.01 }
+        extra: { type: object, additionalProperties: true, description: Datos adicionales libres (objeto JSON). }
+
+    CrearRemesa:
+      type: object
+      additionalProperties: false
+      required: [clienteId, naturalezaCarga, empaque, producto, cantidad, unidadMedida, remitente, destinatario]
+      properties:
+        viajeId: { type: string, format: uuid, nullable: true, description: Viaje al que pertenece (debe estar en `BORRADOR` y ser del mismo cliente). }
+        clienteId: { type: string, format: uuid, description: Cliente activo. }
+        tipoOperacion: { type: string, minLength: 1, maxLength: 200 }
+        naturalezaCarga: { type: string, description: Alias del catálogo `naturaleza_carga`. }
+        empaque: { type: string, description: Alias del catálogo `empaque`. }
+        producto: { $ref: '#/components/schemas/ProductoEntrada' }
+        cantidad: { type: number, exclusiveMinimum: true, minimum: 0, maximum: 99999999 }
+        unidadMedida: { type: string, description: Alias del catálogo `unidad_medida`. }
+        pesoContenedorVacio: { type: number, nullable: true, exclusiveMinimum: true, minimum: 0, maximum: 99999999 }
+        remitente: { $ref: '#/components/schemas/ParteRemesa' }
+        destinatario: { $ref: '#/components/schemas/ParteRemesa' }
+        propietarioCarga:
+          allOf:
+            - $ref: '#/components/schemas/ParteRemesa'
+          nullable: true
+        poliza:
+          allOf:
+            - $ref: '#/components/schemas/Poliza'
+          nullable: true
+        pactoCargue: { $ref: '#/components/schemas/Pacto' }
+        pactoDescargue: { $ref: '#/components/schemas/Pacto' }
+        citaCargue: { type: string, format: date-time, nullable: true }
+        citaDescargue: { type: string, format: date-time, nullable: true }
+        ordenServicioGenerador: { type: string, nullable: true, minLength: 1, maxLength: 200 }
+        valorCobrado: { type: number, minimum: 0, multipleOf: 0.01 }
+        extra: { type: object, additionalProperties: true }
+
+    EditarRemesa:
+      type: object
+      description: Todos los campos son opcionales; solo se cambian los enviados. El servidor **rechaza** campos desconocidos y no admite `viajeId` ni `consecutivo`.
+      allOf:
+        - $ref: '#/components/schemas/CamposRemesa'
+      properties:
+        clienteId: { type: string, format: uuid }
+
+    Tiempos:
+      type: object
+      additionalProperties: false
+      description: Tiempos de cargue y descargue (fecha y hora con desfase horario). **Los seis son obligatorios** para enviar el cumplido.
+      properties:
+        llegadaCargue: { type: string, format: date-time, nullable: true }
+        entradaCargue: { type: string, format: date-time, nullable: true }
+        salidaCargue: { type: string, format: date-time, nullable: true }
+        llegadaDescargue: { type: string, format: date-time, nullable: true }
+        entradaDescargue: { type: string, format: date-time, nullable: true }
+        salidaDescargue: { type: string, format: date-time, nullable: true }
+
+    CumplidoRemesa:
+      type: object
+      additionalProperties: false
+      required: [tipo, cantidadCargada, cantidadEntregada]
+      properties:
+        tipo: { type: string, enum: [NORMAL, SUSPENSION, DIFERENCIA_CANTIDAD] }
+        motivoSuspension: { type: string, nullable: true, description: 'Alias del catálogo `motivo_suspension`; obligatorio si `tipo` es `SUSPENSION`.' }
+        cantidadCargada: { type: number, exclusiveMinimum: true, minimum: 0, maximum: 99999999 }
+        cantidadEntregada: { type: number, minimum: 0, maximum: 99999999 }
+        tiempos: { $ref: '#/components/schemas/Tiempos' }
+        observaciones: { type: string, nullable: true, maxLength: 2000 }
+
+    Remesa:
+      type: object
+      description: Remesa con los valores de catálogo como alias.
+      properties:
+        id: { type: string, format: uuid }
+        viajeId: { type: string, format: uuid, nullable: true }
+        clienteId: { type: string, format: uuid }
+        consecutivo: { type: string, example: DEMO1 }
+        tipoOperacion: { type: string, nullable: true }
+        naturalezaCarga: { type: string, nullable: true }
+        empaque: { type: string, nullable: true }
+        producto:
+          type: object
+          properties:
+            codigo: { type: string, nullable: true }
+            descripcion: { type: string }
+        cantidad: { type: number }
+        unidadMedida: { type: string, nullable: true }
+        pesoContenedorVacio: { type: number, nullable: true }
+        remitente: { type: object, properties: { terceroId: { type: string, format: uuid }, sedeId: { type: string, format: uuid } } }
+        destinatario: { type: object, properties: { terceroId: { type: string, format: uuid }, sedeId: { type: string, format: uuid } } }
+        propietarioCarga: { type: object, nullable: true, properties: { terceroId: { type: string, format: uuid }, sedeId: { type: string, format: uuid, nullable: true } } }
+        poliza: { type: object, nullable: true, description: 'Póliza de la carga (no se incluye en el listado).', additionalProperties: true }
+        pactoCargue: { type: object, properties: { horas: { type: integer }, minutos: { type: integer } } }
+        pactoDescargue: { type: object, properties: { horas: { type: integer }, minutos: { type: integer } } }
+        citaCargue: { type: string, format: date-time, nullable: true }
+        citaDescargue: { type: string, format: date-time, nullable: true }
+        ordenServicioGenerador: { type: string, nullable: true }
+        valorCobrado: { type: number }
+        extra: { type: object, nullable: true, additionalProperties: true, description: Datos adicionales (no se incluye en el listado). }
+        estado: { $ref: '#/components/schemas/EstadoRemesa' }
+        radicado: { type: integer, nullable: true, description: Número de radicado del RNDC; `null` si aún no se radica. }
+        rndcError: { type: string, nullable: true, description: Último error devuelto por el RNDC, si lo hubo. }
+        radicadoAt: { type: string, format: date-time, nullable: true }
+        createdBy: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    CumplidoRemesaVista:
+      type: object
+      nullable: true
+      description: Cumplido de la remesa, o `null` si no tiene.
+      properties:
+        id: { type: string, format: uuid }
+        remesaId: { type: string, format: uuid }
+        tipo: { type: string, enum: [NORMAL, SUSPENSION, DIFERENCIA_CANTIDAD] }
+        motivoSuspension: { type: string, nullable: true }
+        cantidadCargada: { type: number }
+        cantidadEntregada: { type: number }
+        llegadaCargue: { type: string, format: date-time, nullable: true }
+        entradaCargue: { type: string, format: date-time, nullable: true }
+        salidaCargue: { type: string, format: date-time, nullable: true }
+        llegadaDescargue: { type: string, format: date-time, nullable: true }
+        entradaDescargue: { type: string, format: date-time, nullable: true }
+        salidaDescargue: { type: string, format: date-time, nullable: true }
+        observaciones: { type: string, nullable: true }
+        estado: { $ref: '#/components/schemas/EstadoRemesa' }
+        radicado: { type: integer, nullable: true }
+        rndcError: { type: string, nullable: true }
+        radicadoAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    RemesaDetalle:
+      allOf:
+        - $ref: '#/components/schemas/Remesa'
+        - type: object
+          properties:
+            cumplido: { $ref: '#/components/schemas/CumplidoRemesaVista' }
+
+    Trabajo:
+      type: object
+      properties:
+        jobId: { type: string, format: uuid, description: 'Identificador del trabajo; consultar con GET /v1/jobs/{id}.' }
+        estado: { type: string, enum: [EN_COLA, PROCESANDO, ERROR_REINTENTABLE], description: Estado del trabajo al encolarse o el del trabajo activo reutilizado. }
+
+    EncabezadoRespuesta:
+      type: object
+      properties:
+        httpStatusCode: { type: integer, example: 200 }
+        httpStatusDesc: { type: string, example: OK }
+        messageUuid: { type: string, description: Eco del encabezado `message-uuid`. }
+        requestAppId: { type: string, description: Eco del encabezado `request-app-id`. }
+        requestDatetime: { type: string, format: date-time }
+
+    MensajeRespuesta:
+      type: object
+      properties:
+        responseCode: { type: string, example: '200' }
+        responseMessage: { type: string, example: Operación exitosa }
+        responseDetails: { type: string, example: La solicitud se procesó correctamente. }
+
+    Paginacion:
+      type: object
+      properties:
+        totalElement: { type: integer, description: Total de registros que cumplen el filtro. }
+        pageSize: { type: integer }
+        pageNumber: { type: integer }
+        hasMoreElements: { type: boolean }
+
+    ListaRemesas:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Remesa' }
+        pagination: { $ref: '#/components/schemas/Paginacion' }
+
+    RespuestaRemesa:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        data: { $ref: '#/components/schemas/RemesaDetalle' }
+
+    RespuestaJob:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        data: { $ref: '#/components/schemas/Trabajo' }
+
+    ErrorItem:
+      type: object
+      properties:
+        errorCode: { type: string, example: '400' }
+        errorDetail: { type: string, description: 'Mensaje legible. En validación incluye la ruta del campo, ej. `pactoCargue.minutos: Too big`; con varios campos inválidos viene un elemento por error.' }
+
+    RespuestaError:
+      type: object
+      properties:
+        headers: { $ref: '#/components/schemas/EncabezadoRespuesta' }
+        messageResponse: { $ref: '#/components/schemas/MensajeRespuesta' }
+        errors:
+          type: array
+          items: { $ref: '#/components/schemas/ErrorItem' }
+
+  responses:
+    SolicitudInvalida:
+      description: Parámetros inválidos (por ejemplo falta `pageSize`/`pageNumber`, `viajeId` que no es UUID, `radicado` no positivo) o faltan los encabezados `message-uuid` / `request-app-id` / `Idempotency-Key`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }
+    NoAutenticado:
+      description: Token ausente, vencido o sin `custom:tenant_id` (API Gateway responde `{"message":"Unauthorized"}` si el JWT es inválido).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }
+    Prohibido:
+      description: El usuario no está registrado o está inactivo, o su rol no alcanza para la operación.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }
+    NoEncontrado:
+      description: La remesa no existe (o el id está mal formado).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }
+          example:
+            headers: { httpStatusCode: 404, httpStatusDesc: NOT_FOUND, messageUuid: 8d36226a-9e4e-4d93-95cb-6d0c26f3e101, requestAppId: poseidon-front, requestDatetime: '2026-12-16T14:50:00.000Z' }
+            messageResponse: { responseCode: '404', responseMessage: Recurso no encontrado, responseDetails: El recurso solicitado no existe o no está disponible. }
+            errors: [{ errorCode: '404', errorDetail: Remesa no encontrado }]
+    ErrorInterno:
+      description: Error inesperado. El detalle no se expone al cliente (revisar CloudWatch con el `messageUuid`).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/RespuestaError' }

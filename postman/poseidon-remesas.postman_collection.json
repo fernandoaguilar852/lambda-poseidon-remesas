@@ -1,0 +1,319 @@
+{
+  "info": {
+    "name": "Poseidon - Remesas",
+    "description": "Coleccion de la lambda de remesas. Importar tambien poseidon.postman_environment.json y completar refreshToken (ver README). El ID token se renueva solo. Radicar y cumplido son asincronos: encolan un trabajo y responden 202; consulte el resultado con GET /v1/jobs/{id}.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{idToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Renueva el ID token automaticamente con el refresh token (Cognito REFRESH_TOKEN_AUTH).",
+          "const exp = Number(pm.environment.get('idTokenExp') || 0);",
+          "const vigente = pm.environment.get('idToken') && Date.now() < exp - 60000;",
+          "if (!vigente) {",
+          "  if (!pm.environment.get('refreshToken')) {",
+          "    console.error('Falta la variable de entorno refreshToken (ver README, seccion Postman).');",
+          "  } else {",
+          "    pm.sendRequest({",
+          "      url: 'https://cognito-idp.' + pm.environment.get('region') + '.amazonaws.com/',",
+          "      method: 'POST',",
+          "      header: {",
+          "        'Content-Type': 'application/x-amz-json-1.1',",
+          "        'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth'",
+          "      },",
+          "      body: { mode: 'raw', raw: JSON.stringify({",
+          "        AuthFlow: 'REFRESH_TOKEN_AUTH',",
+          "        ClientId: pm.environment.get('clientId'),",
+          "        AuthParameters: { REFRESH_TOKEN: pm.environment.get('refreshToken') }",
+          "      }) }",
+          "    }, function (err, res) {",
+          "      if (err || res.code !== 200) {",
+          "        console.error('No se pudo renovar el token:', err || res.text());",
+          "      } else {",
+          "        const r = res.json().AuthenticationResult;",
+          "        pm.environment.set('idToken', r.IdToken);",
+          "        pm.environment.set('idTokenExp', String(Date.now() + r.ExpiresIn * 1000));",
+          "      }",
+          "    });",
+          "  }",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Listar remesas",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/remesas?pageSize=20&pageNumber=1",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "remesas"
+          ],
+          "query": [
+            {
+              "key": "pageSize",
+              "value": "20"
+            },
+            {
+              "key": "pageNumber",
+              "value": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "2. Remesas de un viaje por estado",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/remesas?pageSize=20&pageNumber=1&viajeId={{viajeId}}&estado=BORRADOR",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "remesas"
+          ],
+          "query": [
+            {
+              "key": "pageSize",
+              "value": "20"
+            },
+            {
+              "key": "pageNumber",
+              "value": "1"
+            },
+            {
+              "key": "viajeId",
+              "value": "{{viajeId}}"
+            },
+            {
+              "key": "estado",
+              "value": "BORRADOR"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "3. Crear remesa",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/remesas",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "remesas"
+          ],
+          "query": []
+        },
+        "description": "PLANTILLA: reemplazar los marcadores <alias ...> por alias reales del catalogo y las variables por ids reales (cliente activo; tercero y sede ACTIVOS, con la sede perteneciente al tercero). Da 400 mientras los catalogos naturaleza_carga, empaque y unidad_medida esten vacios. Si no se envia el pacto, hacen falta los parametros horas_pacto_cargue_default y horas_pacto_descargue_default.",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"clienteId\": \"{{clienteId}}\",\n  \"naturalezaCarga\": \"<alias naturaleza_carga>\",\n  \"empaque\": \"<alias empaque>\",\n  \"producto\": {\n    \"descripcion\": \"Mercancia general\"\n  },\n  \"cantidad\": 1000,\n  \"unidadMedida\": \"<alias unidad_medida>\",\n  \"remitente\": {\n    \"terceroId\": \"{{terceroId}}\",\n    \"sedeId\": \"{{sedeId}}\"\n  },\n  \"destinatario\": {\n    \"terceroId\": \"{{terceroId}}\",\n    \"sedeId\": \"{{sedeId}}\"\n  },\n  \"pactoCargue\": {\n    \"horas\": 2,\n    \"minutos\": 0\n  },\n  \"pactoDescargue\": {\n    \"horas\": 2,\n    \"minutos\": 0\n  }\n}"
+        }
+      }
+    },
+    {
+      "name": "4. Obtener remesa",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/remesas/{{remesaId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "remesas",
+            "{{remesaId}}"
+          ],
+          "query": []
+        }
+      }
+    },
+    {
+      "name": "5. Editar remesa (solo BORRADOR o RECHAZADO)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/remesas/{{remesaId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "remesas",
+            "{{remesaId}}"
+          ],
+          "query": []
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"cantidad\": 1200\n}"
+        }
+      }
+    },
+    {
+      "name": "6. Radicar ante el RNDC (asincrono, 202)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{$guid}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/remesas/{{remesaId}}/radicar",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "remesas",
+            "{{remesaId}}",
+            "radicar"
+          ],
+          "query": []
+        },
+        "description": "Encola la radicacion (proceso 3). Solo con la remesa en BORRADOR. Exige configuracion RNDC activa (422 si no)."
+      }
+    },
+    {
+      "name": "7. Cumplido de la remesa (asincrono, 202)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "message-uuid",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "request-app-id",
+            "value": "postman"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{$guid}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/remesas/{{remesaId}}/cumplido",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "v1",
+            "remesas",
+            "{{remesaId}}",
+            "cumplido"
+          ],
+          "query": []
+        },
+        "description": "Solo con la remesa RADICADA. Los seis tiempos son obligatorios. DIFERENCIA_CANTIDAD solo cuando la cantidad entregada difiere de la cargada; SUSPENSION exige motivoSuspension del catalogo.",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"tipo\": \"NORMAL\",\n  \"cantidadCargada\": 1000,\n  \"cantidadEntregada\": 1000,\n  \"tiempos\": {\n    \"llegadaCargue\": \"2026-12-16T08:00:00-05:00\",\n    \"entradaCargue\": \"2026-12-16T08:30:00-05:00\",\n    \"salidaCargue\": \"2026-12-16T10:00:00-05:00\",\n    \"llegadaDescargue\": \"2026-12-17T08:00:00-05:00\",\n    \"entradaDescargue\": \"2026-12-17T08:30:00-05:00\",\n    \"salidaDescargue\": \"2026-12-17T10:00:00-05:00\"\n  }\n}"
+        }
+      }
+    }
+  ]
+}
