@@ -176,6 +176,15 @@ Resources:
       AuthorizerId: !Ref AuthorizerId
       Target: !Sub integrations/${RemesasIntegration}
 
+  RutaAnular:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiId
+      RouteKey: 'POST /v1/remesas/{id}/anular'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AuthorizerId
+      Target: !Sub integrations/${RemesasIntegration}
+
   RutaRadicar:
     Type: AWS::ApiGatewayV2::Route
     Properties:

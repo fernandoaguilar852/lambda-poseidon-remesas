@@ -289,6 +289,55 @@ paths:
               schema: { $ref: '#/components/schemas/RespuestaError' }
         '500': { $ref: '#/components/responses/ErrorInterno' }
 
+  /v1/remesas/{id}/anular:
+    parameters:
+      - $ref: '#/components/parameters/IdRemesa'
+      - $ref: '#/components/parameters/MessageUuid'
+      - $ref: '#/components/parameters/RequestAppId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+    post:
+      tags: [RNDC]
+      summary: Anular una remesa radicada ante el RNDC
+      description: |
+        Encola la **anulación** de una remesa `RADICADO` (proceso 9 del RNDC). Rol mínimo: **`admin`**. Exige `Idempotency-Key`.
+
+        Mientras el RNDC no responde, la remesa sigue `RADICADO` con `anulacionEstado: PENDIENTE`. Si el RNDC acepta, queda
+        `ANULADO` y **conserva su radicado**; si rechaza, queda `anulacionEstado: RECHAZADA` con `anulacionError` y se puede
+        pedir de nuevo.
+
+        **Motivos:** `GET /v1/catalogos/motivo_anulacion_remesa` (`ERROR_DIGITACION`, `CANCELACION_SERVICIO`).
+
+        **Reglas:** la remesa no puede estar en un manifiesto vigente (anule primero el manifiesto o el viaje), no puede tener
+        cumplidos registrados (se anulan en el portal del RNDC) ni una anulación en trámite. El RNDC solo permite anular la
+        remesa dentro de la primera hora de registrada (según su manual; sin verificar contra el RNDC).
+      operationId: anularRemesa
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [motivo, observaciones]
+              properties:
+                motivo: { type: string, description: Alias del catálogo `motivo_anulacion_remesa`., example: ERROR_DIGITACION }
+                observaciones: { type: string, minLength: 1, maxLength: 200, example: Cantidad mal digitada }
+      responses:
+        '202':
+          description: Anulación encolada.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaJob' }
+        '400': { $ref: '#/components/responses/SolicitudInvalida' }
+        '401': { $ref: '#/components/responses/NoAutenticado' }
+        '403': { $ref: '#/components/responses/Prohibido' }
+        '404': { $ref: '#/components/responses/NoEncontrado' }
+        '409':
+          description: La remesa no está radicada, ya tiene una anulación en trámite, está en un manifiesto vigente o tiene cumplidos; o la `Idempotency-Key` ya se usó con una solicitud distinta.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RespuestaError' }
+        '500': { $ref: '#/components/responses/ErrorInterno' }
+
   /v1/remesas/{id}/cumplido:
     parameters:
       - $ref: '#/components/parameters/IdRemesa'
